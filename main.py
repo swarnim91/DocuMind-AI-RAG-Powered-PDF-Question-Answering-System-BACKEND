@@ -14,14 +14,19 @@ from custom_types import RAGSearchResult, RAGUpsertResult, RAGChunkAndSrc
 
 load_dotenv()
 
-client = Groq(api_key=os.getenv("GROQ_API_KEY"))
+
+def _get_groq_client() -> Groq:
+    api_key = os.getenv("GROQ_API_KEY")
+    if not api_key:
+        raise RuntimeError("GROQ_API_KEY environment variable is not set")
+    return Groq(api_key=api_key)
 
 
 inngest_client = inngest.Inngest(
     app_id="rag_app",
     logger=logging.getLogger("uvicorn"),
-    is_production=False,
-    serializer=inngest.PydanticSerializer()
+    is_production=os.getenv("INNGEST_PRODUCTION", "false").lower() == "true",
+    serializer=inngest.PydanticSerializer(),
 )
 
 
@@ -106,8 +111,7 @@ async def rag_query_pdf_ai(ctx: inngest.Context):
         )
 
     def _ask_llm(user_content: str):
-
-        response = client.chat.completions.create(
+        response = _get_groq_client().chat.completions.create(
             model="llama-3.3-70b-versatile",
             messages=[
                 {
@@ -133,6 +137,13 @@ async def rag_query_pdf_ai(ctx: inngest.Context):
         lambda: _search(question, top_k),
         output_type=RAGSearchResult
     )
+
+    if not found.contexts:
+        return {
+            "answer": "No relevant document context found. Please upload and ingest a PDF first.",
+            "sources": [],
+            "num_contexts": 0,
+        }
 
     context_block = "\n\n".join(f"- {c}" for c in found.contexts)
 

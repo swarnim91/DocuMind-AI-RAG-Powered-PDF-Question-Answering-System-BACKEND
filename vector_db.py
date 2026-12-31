@@ -1,10 +1,20 @@
+import os
+
 from qdrant_client import QdrantClient
-from qdrant_client.models import VectorParams, Distance, PointStruct
+from qdrant_client.models import Distance, PointStruct, VectorParams
 
 
 class QdrantStorage:
-    def __init__(self, url="http://localhost:6333", collection="docs", dim=384):
-        self.client = QdrantClient(url=url, timeout=30)
+    def __init__(
+        self,
+        url: str | None = None,
+        collection: str = "docs",
+        dim: int = 384,
+        api_key: str | None = None,
+    ):
+        resolved_url = url or os.getenv("QDRANT_URL", "http://localhost:6333")
+        resolved_key = api_key if api_key is not None else os.getenv("QDRANT_API_KEY")
+        self.client = QdrantClient(url=resolved_url, api_key=resolved_key, timeout=30)
         self.collection = collection
 
         if not self.client.collection_exists(self.collection):
@@ -14,6 +24,9 @@ class QdrantStorage:
             )
 
     def upsert(self, ids, vectors, payloads):
+        if not ids:
+            return
+
         points = [
             PointStruct(
                 id=ids[i],
@@ -30,12 +43,11 @@ class QdrantStorage:
             collection_name=self.collection,
             query=query_vector,
             limit=top_k,
-            with_payload=True
-
+            with_payload=True,
         )
 
         contexts = []
-        sources = set()
+        sources: dict[str, None] = {}
 
         for r in results.points:
             payload = r.payload or {}
@@ -44,6 +56,7 @@ class QdrantStorage:
 
             if text:
                 contexts.append(text)
-                sources.add(source)
+                if source:
+                    sources[source] = None
 
-        return {"contexts": contexts, "sources": list(sources)}
+        return {"contexts": contexts, "sources": list(sources.keys())}
