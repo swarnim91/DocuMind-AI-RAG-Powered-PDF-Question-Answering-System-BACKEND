@@ -9,7 +9,7 @@ import uuid
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
-from groq import Groq
+from groq import Groq, NotFoundError
 import httpx
 import inngest
 import inngest.fast_api
@@ -63,22 +63,57 @@ def _search_rag(question: str, top_k: int = 5) -> RAGSearchResult:
 
 
 def _ask_llm(user_content: str) -> str:
-    response = _get_groq_client().chat.completions.create(
-        model="llama-3.3-70b-versatile",
-        messages=[
-            {
-                "role": "system",
-                "content": "You answer questions using only the provided context.",
-            },
-            {
-                "role": "user",
-                "content": user_content,
-            },
-        ],
-        temperature=0.2,
-        max_tokens=1024,
-    )
-    return response.choices[0].message.content.strip()
+    groq_client = _get_groq_client()
+    preferred_model = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
+    candidates = [preferred_model]
+    if "llama-3.1-8b-instant" not in candidates:
+        candidates.append("llama-3.1-8b-instant")
+
+    messages = [
+        {
+            "role": "system",
+            "content": "You answer questions using only the provided context.",
+        },
+        {
+            "role": "user",
+            "content": user_content,
+        },
+    ]
+
+    last_not_found: NotFoundError | None = None
+    for model_name in candidates:
+        try:
+            response = groq_client.chat.completions.create(
+                model=model_name,
+                messages=messages,
+                temperature=0.2,
+                max_tokens=1024,
+            )
+            return response.choices[0].message.content.strip()
+        except NotFoundError as exc:
+            last_not_found = exc
+
+    # Last-resort fallback: pick first active text model from the account's model list
+    available = [
+        m.id
+        for m in groq_client.models.list().data
+        if not any(tag in m.id.lower() for tag in ("whisper", "guard", "tts", "playai"))
+    ]
+    for model_name in available:
+        try:
+            response = groq_client.chat.completions.create(
+                model=model_name,
+                messages=messages,
+                temperature=0.2,
+                max_tokens=1024,
+            )
+            return response.choices[0].message.content.strip()
+        except NotFoundError as exc:
+            last_not_found = exc
+
+    if last_not_found is not None:
+        raise last_not_found
+    raise RuntimeError("No accessible Groq chat model found for this API key")
 
 
 def _build_query_prompt(question: str, contexts: list[str]) -> str:
