@@ -1,5 +1,6 @@
 import base64
 import datetime
+from functools import lru_cache
 import logging
 import os
 from pathlib import Path
@@ -9,6 +10,7 @@ import uuid
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
 from groq import Groq
+import httpx
 import inngest
 import inngest.fast_api
 import pydantic
@@ -20,11 +22,12 @@ from custom_types import RAGQueryResult, RAGSearchResult, RAGUpsertResult, RAGCh
 load_dotenv()
 
 
+@lru_cache(maxsize=1)
 def _get_groq_client() -> Groq:
     api_key = os.getenv("GROQ_API_KEY")
     if not api_key:
         raise RuntimeError("GROQ_API_KEY environment variable is not set")
-    return Groq(api_key=api_key)
+    return Groq(api_key=api_key, http_client=httpx.Client(timeout=60.0))
 
 
 inngest_client = inngest.Inngest(
