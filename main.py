@@ -1,16 +1,21 @@
-from groq import Groq
+import base64
+import datetime
 import logging
-from fastapi import FastAPI
+import os
+from pathlib import Path
+import tempfile
+import uuid
+
+from dotenv import load_dotenv
+from fastapi import FastAPI, HTTPException
+from groq import Groq
 import inngest
 import inngest.fast_api
-from dotenv import load_dotenv
-import uuid
-import os
-import datetime
+import pydantic
 
 from data_loader import load_and_chunk_pdf, embed_texts
 from vector_db import QdrantStorage
-from custom_types import RAGSearchResult, RAGUpsertResult, RAGChunkAndSrc
+from custom_types import RAGQueryResult, RAGSearchResult, RAGUpsertResult, RAGChunkAndSrc
 
 load_dotenv()
 
@@ -29,6 +34,58 @@ inngest_client = inngest.Inngest(
     serializer=inngest.PydanticSerializer(),
 )
 
+
+
+def _upsert_chunks(chunks: list[str], source_id: str) -> RAGUpsertResult:
+    vecs = embed_texts(chunks)
+    ids = [
+        str(uuid.uuid5(uuid.NAMESPACE_URL, f"{source_id}:{i}"))
+        for i in range(len(chunks))
+    ]
+    payloads = [
+        {"source": source_id, "text": chunks[i]}
+        for i in range(len(chunks))
+    ]
+    QdrantStorage().upsert(ids, vecs, payloads)
+    return RAGUpsertResult(ingested=len(chunks))
+
+
+def _search_rag(question: str, top_k: int = 5) -> RAGSearchResult:
+    query_vec = embed_texts([question])[0]
+    found = QdrantStorage().search(query_vec, top_k)
+    return RAGSearchResult(
+        contexts=found["contexts"],
+        sources=found["sources"],
+    )
+
+
+def _ask_llm(user_content: str) -> str:
+    response = _get_groq_client().chat.completions.create(
+        model="llama-3.3-70b-versatile",
+        messages=[
+            {
+                "role": "system",
+                "content": "You answer questions using only the provided context.",
+            },
+            {
+                "role": "user",
+                "content": user_content,
+            },
+        ],
+        temperature=0.2,
+        max_tokens=1024,
+    )
+    return response.choices[0].message.content.strip()
+
+
+def _build_query_prompt(question: str, contexts: list[str]) -> str:
+    context_block = "\n\n".join(f"- {c}" for c in contexts)
+    return (
+        "Use the following context to answer the question.\n\n"
+        f"Context:\n{context_block}\n\n"
+        f"Question: {question}\n"
+        "Answer concisely using the context above."
+    )
 
 
 @inngest_client.create_function(
@@ -54,27 +111,6 @@ async def rag_ingest_pdf(ctx: inngest.Context):
             source_id=source_id
         )
 
-    def _upsert(chunks_and_src: RAGChunkAndSrc) -> RAGUpsertResult:
-
-        chunks = chunks_and_src.chunks
-        source_id = chunks_and_src.source_id
-
-        vecs = embed_texts(chunks)
-
-        ids = [
-            str(uuid.uuid5(uuid.NAMESPACE_URL, f"{source_id}:{i}"))
-            for i in range(len(chunks))
-        ]
-
-        payloads = [
-            {"source": source_id, "text": chunks[i]}
-            for i in range(len(chunks))
-        ]
-
-        QdrantStorage().upsert(ids, vecs, payloads)
-
-        return RAGUpsertResult(ingested=len(chunks))
-
     chunks_and_src = await ctx.step.run(
         "load-and-chunk",
         lambda: _load(ctx),
@@ -83,7 +119,7 @@ async def rag_ingest_pdf(ctx: inngest.Context):
 
     ingested = await ctx.step.run(
         "embed-and-upsert",
-        lambda: _upsert(chunks_and_src),
+        lambda: _upsert_chunks(chunks_and_src.chunks, chunks_and_src.source_id or ""),
         output_type=RAGUpsertResult
     )
 
@@ -97,44 +133,12 @@ async def rag_ingest_pdf(ctx: inngest.Context):
     trigger=inngest.TriggerEvent(event="rag/query_pdf_ai")
 )
 async def rag_query_pdf_ai(ctx: inngest.Context):
-
-    def _search(question: str, top_k: int = 5) -> RAGSearchResult:
-
-        query_vec = embed_texts([question])[0]
-
-        store = QdrantStorage()
-        found = store.search(query_vec, top_k)
-
-        return RAGSearchResult(
-            contexts=found["contexts"],
-            sources=found["sources"]
-        )
-
-    def _ask_llm(user_content: str):
-        response = _get_groq_client().chat.completions.create(
-            model="llama-3.3-70b-versatile",
-            messages=[
-                {
-                    "role": "system",
-                    "content": "You answer questions using only the provided context."
-                },
-                {
-                    "role": "user",
-                    "content": user_content
-                }
-            ],
-            temperature=0.2,
-            max_tokens=1024
-        )
-
-        return response.choices[0].message.content.strip()
-
     question = ctx.event.data["question"]
     top_k = int(ctx.event.data.get("top_k", 5))
 
     found = await ctx.step.run(
         "embed-and-search",
-        lambda: _search(question, top_k),
+        lambda: _search_rag(question, top_k),
         output_type=RAGSearchResult
     )
 
@@ -145,14 +149,7 @@ async def rag_query_pdf_ai(ctx: inngest.Context):
             "num_contexts": 0,
         }
 
-    context_block = "\n\n".join(f"- {c}" for c in found.contexts)
-
-    user_content = (
-        "Use the following context to answer the question.\n\n"
-        f"Context:\n{context_block}\n\n"
-        f"Question: {question}\n"
-        "Answer concisely using the context above."
-    )
+    user_content = _build_query_prompt(question, found.contexts)
 
     answer = await ctx.step.run(
         "generate-answer",
@@ -166,9 +163,63 @@ async def rag_query_pdf_ai(ctx: inngest.Context):
     }
 
 
+class IngestRequest(pydantic.BaseModel):
+    filename: str
+    content_base64: str
+
+
+class QueryRequest(pydantic.BaseModel):
+    question: str
+    top_k: int = 5
 
 
 app = FastAPI()
+
+
+@app.post("/ingest", response_model=RAGUpsertResult)
+def ingest_pdf_endpoint(req: IngestRequest) -> RAGUpsertResult:
+    try:
+        pdf_bytes = base64.b64decode(req.content_base64, validate=True)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="Invalid base64 PDF payload") from exc
+
+    if not pdf_bytes:
+        raise HTTPException(status_code=400, detail="Uploaded PDF is empty")
+
+    source_id = Path(req.filename).name or "uploaded.pdf"
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tmp:
+            tmp.write(pdf_bytes)
+            tmp_path = Path(tmp.name)
+
+        chunks = load_and_chunk_pdf(tmp_path)
+        return _upsert_chunks(chunks, source_id)
+    finally:
+        if tmp_path and tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+
+
+@app.post("/query", response_model=RAGQueryResult)
+def query_pdf_endpoint(req: QueryRequest) -> RAGQueryResult:
+    question = req.question.strip()
+    if not question:
+        raise HTTPException(status_code=400, detail="Question cannot be empty")
+
+    found = _search_rag(question, req.top_k)
+    if not found.contexts:
+        return RAGQueryResult(
+            answer="No relevant document context found. Please upload and ingest a PDF first.",
+            sources=[],
+            num_contexts=0,
+        )
+
+    answer = _ask_llm(_build_query_prompt(question, found.contexts))
+    return RAGQueryResult(
+        answer=answer,
+        sources=found.sources,
+        num_contexts=len(found.contexts),
+    )
 
 inngest.fast_api.serve(
     app,
