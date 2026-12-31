@@ -1,7 +1,19 @@
+from functools import lru_cache
 import os
 
 from qdrant_client import QdrantClient
 from qdrant_client.models import Distance, PointStruct, VectorParams
+
+
+@lru_cache(maxsize=4)
+def _get_qdrant_client(
+    url: str | None,
+    api_key: str | None,
+    path: str,
+) -> QdrantClient:
+    if url:
+        return QdrantClient(url=url, api_key=api_key, timeout=30)
+    return QdrantClient(path=path)
 
 
 class QdrantStorage:
@@ -11,10 +23,12 @@ class QdrantStorage:
         collection: str = "docs",
         dim: int = 384,
         api_key: str | None = None,
+        path: str | None = None,
     ):
-        resolved_url = url or os.getenv("QDRANT_URL", "http://localhost:6333")
+        resolved_url = url or os.getenv("QDRANT_URL")
         resolved_key = api_key if api_key is not None else os.getenv("QDRANT_API_KEY")
-        self.client = QdrantClient(url=resolved_url, api_key=resolved_key, timeout=30)
+        resolved_path = path or os.getenv("QDRANT_PATH", "./qdrant_storage")
+        self.client = _get_qdrant_client(resolved_url, resolved_key, resolved_path)
         self.collection = collection
 
         if not self.client.collection_exists(self.collection):
